@@ -1,0 +1,24 @@
+# Un bloc par nœud : ROS 2 applique les paramètres d'après le nom du nœud.
+r2d2_master:
+  ros__parameters:
+    texte: "MASTER SIME"
+    speed: 4.0          # unités turtlesim par seconde
+    pen_colors: ["red", "green", "blue", "yellow", "purple"]
+
+c3po_follower:
+  ros__parameters:
+    spawn_x: 8.0
+    spawn_y: 2.0
+    speed: 3.0
+    follow_distance: 2.0
+    elimination_range: 1.5
+
+enemy_spawner:
+  ros__parameters:
+    spawn_rate: 5.0     # secondes entre deux apparitions
+    max_enemies: 5
+
+mission_supervisor:
+  ros__parameters:
+    mission_timeout: 300.0
+    communication_timeout: 10.0

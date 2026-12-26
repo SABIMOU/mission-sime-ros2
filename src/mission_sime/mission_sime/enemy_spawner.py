@@ -1,255 +1,119 @@
 #!/usr/bin/env python3
 """
-Nœud Enemy Spawner
-- Génère des ennemis aléatoirement selon une fréquence
-- Gère le cycle de vie des ennemis
-- Répond aux demandes d'élimination
-- Publie les statuts d'ennemis
+Nœud Enemy Spawner.
+
+- Fait apparaître des ennemis à intervalle régulier
+- Répond aux demandes /spawn_robot et /remove_robot
+- Publie l'état des ennemis sur /enemy_status
 """
 
-import rclpy
-from rclpy.node import Node
-import random
-import time
-from typing import Dict, List
 import math
+import random
 
-from mission_sime.msg import EnemyStatus
-from mission_sime.srv import SpawnRobot, RemoveRobot
-from turtlesim.srv import Spawn, Kill
+import rclpy
+from mission_sime_interfaces.msg import EnemyStatus
+from mission_sime_interfaces.srv import RemoveRobot, SpawnRobot
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from turtlesim.srv import Kill, Spawn
+
 
 class EnemySpawner(Node):
     def __init__(self):
         super().__init__('enemy_spawner')
-        
-        # Déclaration des paramètres
-        self.declare_parameter('spawn_rate', 5.0)  # secondes entre les spawns
+
+        self.declare_parameter('spawn_rate', 5.0)
         self.declare_parameter('max_enemies', 5)
-        self.declare_parameter('spawn_area_min_x', 1.0)
-        self.declare_parameter('spawn_area_max_x', 10.0)
-        self.declare_parameter('spawn_area_min_y', 1.0)
-        self.declare_parameter('spawn_area_max_y', 10.0)
-        
-        # Récupération des paramètres
-        self.spawn_rate = self.get_parameter('spawn_rate').value
-        self.max_enemies = self.get_parameter('max_enemies').value
-        self.spawn_area_min_x = self.get_parameter('spawn_area_min_x').value
-        self.spawn_area_max_x = self.get_parameter('spawn_area_max_x').value
-        self.spawn_area_min_y = self.get_parameter('spawn_area_min_y').value
-        self.spawn_area_max_y = self.get_parameter('spawn_area_max_y').value
-        
-        self.get_logger().info('⚔️ Enemy Spawner initialisé')
-        self.get_logger().info(f'Fréquence de spawn: {self.spawn_rate}s')
-        self.get_logger().info(f'Nombre max d\'ennemis: {self.max_enemies}')
-        
-        # État interne
-        self.enemies: Dict[str, EnemyStatus] = {}  # name -> EnemyStatus
-        self.enemy_counter = 0
-        
-        # Publisher
-        self.enemy_publisher = self.create_publisher(EnemyStatus, '/enemy_status', 10)
-        
-        # Services (serveur)
-        self.spawn_service = self.create_service(SpawnRobot, '/spawn_robot', self.spawn_robot_callback)
-        self.remove_service = self.create_service(RemoveRobot, '/remove_robot', self.remove_robot_callback)
-        
-        # Clients de service turtlesim
-        self.spawn_client = self.create_client(Spawn, '/spawn')
-        self.kill_client = self.create_client(Kill, '/kill')
-        
-        # Attendre que les services soient disponibles
-        while not self.spawn_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('⏳ En attente du service /spawn...')
-        
-        # Timer pour le spawn automatique
-        self.create_timer(self.spawn_rate, self.auto_spawn_enemy)
-        
-        # Timer pour la publication régulière des statuts
-        self.create_timer(1.0, self.publish_enemy_statuses)  # 1 Hz
-        
-        self.get_logger().info('✅ Enemy Spawner prêt à générer des ennemis!')
-    
-    def generate_random_position(self) -> tuple:
-        """Génère une position aléatoire dans la zone de spawn"""
-        x = random.uniform(self.spawn_area_min_x, self.spawn_area_max_x)
-        y = random.uniform(self.spawn_area_min_y, self.spawn_area_max_y)
-        return x, y
-    
-    def generate_enemy_name(self) -> str:
-        """Génère un nom unique pour l'ennemi"""
-        self.enemy_counter += 1
-        return f"enemy_{self.enemy_counter}"
-    
-    def spawn_turtlesim_robot(self, name: str, x: float, y: float) -> bool:
-        """Fait apparaître un robot dans turtlesim"""
-        try:
-            if self.spawn_client.wait_for_service(timeout_sec=2.0):
-                request = Spawn.Request()
-                request.x = x
-                request.y = y
-                request.theta = random.uniform(0, 2 * math.pi)  # Orientation aléatoire
-                request.name = name
-                
-                future = self.spawn_client.call_async(request)
-                rclpy.spin_until_future_complete(self, future)
-                
-                return future.result() is not None
-            else:
-                self.get_logger().warn('❌ Service /spawn non disponible')
-                return False
-        except Exception as e:
-            self.get_logger().error(f'❌ Erreur lors du spawn: {e}')
+        self.max_ennemis = self.get_parameter('max_enemies').value
+
+        self.ennemis = {}  # nom -> EnemyStatus
+        self.compteur = 0
+
+        self.publisher = self.create_publisher(EnemyStatus, '/enemy_status', 10)
+        self.create_service(SpawnRobot, '/spawn_robot', self.spawn_callback)
+        self.create_service(RemoveRobot, '/remove_robot', self.remove_callback)
+        # Groupe à part : sinon la réponse d'un service attendrait la fin du
+        # callback qui l'attend lui-même, et le nœud se bloquerait.
+        groupe = ReentrantCallbackGroup()
+        self.spawn = self.create_client(Spawn, '/spawn', callback_group=groupe)
+        self.kill = self.create_client(Kill, '/kill', callback_group=groupe)
+
+        self.create_timer(self.get_parameter('spawn_rate').value, self.apparition_auto)
+        self.create_timer(1.0, self.publier_etats)
+        self.get_logger().info('Générateur d\'ennemis prêt')
+
+    async def apparition_auto(self):
+        if len(self.ennemis) < self.max_ennemis:
+            await self.creer(self.nouveau_nom(), *self.position_aleatoire())
+
+    def nouveau_nom(self):
+        self.compteur += 1
+        return f'enemy_{self.compteur}'
+
+    @staticmethod
+    def position_aleatoire():
+        return random.uniform(1.0, 10.0), random.uniform(1.0, 10.0)
+
+    async def creer(self, nom, x, y):
+        """Fait apparaître une tortue ennemie. Renvoie False en cas d'échec."""
+        if not self.spawn.service_is_ready():
             return False
-    
-    def auto_spawn_enemy(self):
-        """Spawn automatique d'ennemis selon la fréquence configurée"""
-        if len(self.enemies) >= self.max_enemies:
-            self.get_logger().debug('📊 Nombre max d\'ennemis atteint', throttle_duration_sec=5.0)
-            return
-        
-        # Générer un nouvel ennemi
-        enemy_name = self.generate_enemy_name()
-        x, y = self.generate_random_position()
-        
-        self.get_logger().info(f'🎯 Tentative de spawn: {enemy_name} à ({x:.1f}, {y:.1f})')
-        
-        # Créer le statut d'ennemi
-        enemy_status = EnemyStatus()
-        enemy_status.name = enemy_name
-        enemy_status.x = x
-        enemy_status.y = y
-        enemy_status.state = "spawning"
-        
-        # Publier le statut "spawning"
-        self.enemy_publisher.publish(enemy_status)
-        
-        # Spawn dans turtlesim
-        if self.spawn_turtlesim_robot(enemy_name, x, y):
-            enemy_status.state = "alive"
-            self.enemies[enemy_name] = enemy_status
-            self.get_logger().info(f'✅ Ennemi spawné: {enemy_name} à ({x:.1f}, {y:.1f})')
-            
-            # Publier le statut "alive"
-            self.enemy_publisher.publish(enemy_status)
-        else:
-            self.get_logger().error(f'❌ Échec du spawn: {enemy_name}')
-            enemy_status.state = "failed"
-            self.enemy_publisher.publish(enemy_status)
-    
-    def remove_robot_callback(self, request: RemoveRobot.Request, response: RemoveRobot.Response):
-        """Callback pour le service d'élimination d'ennemi"""
-        enemy_name = request.name
-        
-        self.get_logger().info(f'🎯 Demande d\'élimination: {enemy_name}')
-        
-        if enemy_name in self.enemies:
-            # Tuer la tortue dans turtlesim
-            if self.kill_turtlesim_robot(enemy_name):
-                # Mettre à jour le statut
-                self.enemies[enemy_name].state = "eliminated"
-                
-                # Publier le statut "eliminated"
-                self.enemy_publisher.publish(self.enemies[enemy_name])
-                
-                # Supprimer de la liste
-                del self.enemies[enemy_name]
-                
-                response.success = True
-                response.message = f"Ennemi {enemy_name} éliminé avec succès"
-                self.get_logger().info(f'✅ {response.message}')
-            else:
-                response.success = False
-                response.message = f"Échec de l'élimination de {enemy_name}"
-                self.get_logger().error(f'❌ {response.message}')
-        else:
-            response.success = False
-            response.message = f"Ennemi {enemy_name} non trouvé"
-            self.get_logger().warn(f'⚠️ {response.message}')
-        
+        ennemi = EnemyStatus(name=nom, x=float(x), y=float(y), state='spawning')
+        self.publisher.publish(ennemi)
+        reponse = await self.spawn.call_async(Spawn.Request(
+            x=ennemi.x, y=ennemi.y, theta=random.uniform(0, 2 * math.pi), name=nom))
+        # turtlesim renvoie un nom vide si le nom est déjà pris.
+        if not reponse.name:
+            ennemi.state = 'failed'
+            self.publisher.publish(ennemi)
+            return False
+        ennemi.state = 'alive'
+        self.ennemis[nom] = ennemi
+        self.publisher.publish(ennemi)
+        self.get_logger().info(f'{nom} apparu en ({x:.1f}, {y:.1f})')
+        return True
+
+    async def spawn_callback(self, request, response):
+        nom = request.name or self.nouveau_nom()
+        x, y = request.x, request.y
+        if x == 0.0 and y == 0.0:  # position non précisée
+            x, y = self.position_aleatoire()
+        response.success = nom not in self.ennemis and await self.creer(nom, x, y)
+        response.message = (
+            f'{nom} apparu en ({x:.1f}, {y:.1f})' if response.success
+            else f'Impossible de créer {nom} : nom déjà pris ou turtlesim absent')
         return response
-    
-    def kill_turtlesim_robot(self, name: str) -> bool:
-        """Supprime un robot de turtlesim"""
-        try:
-            if self.kill_client.wait_for_service(timeout_sec=2.0):
-                request = Kill.Request()
-                request.name = name
-                
-                future = self.kill_client.call_async(request)
-                rclpy.spin_until_future_complete(self, future)
-                
-                return future.result() is not None
-            else:
-                self.get_logger().warn('❌ Service /kill non disponible')
-                return False
-        except Exception as e:
-            self.get_logger().error(f'❌ Erreur lors de l\'élimination: {e}')
-            return False
-    
-    def spawn_robot_callback(self, request: SpawnRobot.Request, response: SpawnRobot.Response):
-        """Callback pour le service de spawn manuel"""
-        enemy_name = request.name or self.generate_enemy_name()
-        x = request.x if request.x != 0.0 else random.uniform(1.0, 10.0)
-        y = request.y if request.y != 0.0 else random.uniform(1.0, 10.0)
-        
-        self.get_logger().info(f'🎯 Spawn manuel demandé: {enemy_name} à ({x:.1f}, {y:.1f})')
-        
-        # Vérifier si le nom existe déjà
-        if enemy_name in self.enemies:
+
+    async def remove_callback(self, request, response):
+        ennemi = self.ennemis.pop(request.name, None)
+        if ennemi is None:
             response.success = False
-            response.message = f"Le nom {enemy_name} est déjà utilisé"
+            response.message = f'{request.name} est inconnu'
             return response
-        
-        # Créer le statut d'ennemi
-        enemy_status = EnemyStatus()
-        enemy_status.name = enemy_name
-        enemy_status.x = x
-        enemy_status.y = y
-        enemy_status.state = "spawning"
-        
-        # Publier le statut "spawning"
-        self.enemy_publisher.publish(enemy_status)
-        
-        # Spawn dans turtlesim
-        if self.spawn_turtlesim_robot(enemy_name, x, y):
-            enemy_status.state = "alive"
-            self.enemies[enemy_name] = enemy_status
-            
-            response.success = True
-            response.message = f"Ennemi {enemy_name} spawné avec succès à ({x:.1f}, {y:.1f})"
-            self.get_logger().info(f'✅ {response.message}')
-            
-            # Publier le statut "alive"
-            self.enemy_publisher.publish(enemy_status)
-        else:
-            response.success = False
-            response.message = f"Échec du spawn de {enemy_name}"
-            self.get_logger().error(f'❌ {response.message}')
-        
+        await self.kill.call_async(Kill.Request(name=request.name))
+        ennemi.state = 'eliminated'
+        self.publisher.publish(ennemi)
+        response.success = True
+        response.message = f'{request.name} éliminé'
+        self.get_logger().info(response.message)
         return response
-    
-    def publish_enemy_statuses(self):
-        """Publie régulièrement les statuts de tous les ennemis"""
-        for enemy in self.enemies.values():
-            self.enemy_publisher.publish(enemy)
-        
-        # Log du nombre d'ennemis actifs
-        active_enemies = len([e for e in self.enemies.values() if e.state == "alive"])
-        if active_enemies > 0:
-            self.get_logger().debug(f'📊 Ennemis actifs: {active_enemies}/{self.max_enemies}', 
-                                  throttle_duration_sec=5.0)
+
+    def publier_etats(self):
+        for ennemi in self.ennemis.values():
+            self.publisher.publish(ennemi)
+
 
 def main(args=None):
     rclpy.init(args=args)
-    
+    noeud = EnemySpawner()
     try:
-        enemy_spawner = EnemySpawner()
-        rclpy.spin(enemy_spawner)
-    except KeyboardInterrupt:
+        rclpy.spin(noeud)
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        enemy_spawner.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
+
 
 if __name__ == '__main__':
     main()

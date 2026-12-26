@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: osrf/ros:jazzy-desktop
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler
+        run: source /opt/ros/jazzy/setup.bash && colcon build
+      - name: Tester
+        run: |
+          source /opt/ros/jazzy/setup.bash && source install/setup.bash
+          colcon test --packages-select mission_sime --event-handlers console_direct+
+          colcon test-result --verbose
+      - name: Jouer la mission
+        run: |
+          source /opt/ros/jazzy/setup.bash && source install/setup.bash
+          export QT_QPA_PLATFORM=offscreen
+          timeout --signal=INT 60 ros2 launch mission_sime mission.launch.py 2>&1 | tee mission.log || true
+          grep -q "Statut : COMPLETED" mission.log
+          grep -q "Lettres écrites : 10" mission.log

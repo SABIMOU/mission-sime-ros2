@@ -1,279 +1,149 @@
 #!/usr/bin/env python3
 """
-Nœud C-3PO Follower
-- Suit R2-D2 à distance configurable
-- Reproduit les mouvements exacts
-- Élimine les ennemis proches
-- Interrompt le suivi pour menaces
+Nœud C-3PO Follower.
+
+- Suit R2-D2 à une distance configurable
+- Interrompt le suivi pour éliminer un ennemi à portée
 """
 
-import rclpy
-from rclpy.node import Node
 import math
-import time
-from typing import List, Optional
 
-from mission_sime.msg import RobotPose, EnemyStatus
-from mission_sime.srv import RemoveRobot
-from turtlesim.srv import Spawn, TeleportAbsolute
+import rclpy
+from mission_sime_interfaces.msg import EnemyStatus, RobotPose
+from mission_sime_interfaces.srv import RemoveRobot
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from turtlesim.srv import SetPen, Spawn, TeleportAbsolute
+
+from mission_sime.geometrie import plus_proche, position_de_suivi
+
+PERIODE = 0.1  # secondes
+
 
 class C3POFollower(Node):
     def __init__(self):
         super().__init__('c3po_follower')
-        
-        # Déclaration des paramètres
+
+        self.declare_parameter('spawn_x', 8.0)
+        self.declare_parameter('spawn_y', 2.0)
+        self.declare_parameter('speed', 3.0)
         self.declare_parameter('follow_distance', 2.0)
         self.declare_parameter('elimination_range', 1.5)
-        self.declare_parameter('spawn_x', 8.0)
-        self.declare_parameter('spawn_y', 8.0)
-        
-        # Récupération des paramètres
-        self.follow_distance = self.get_parameter('follow_distance').value
-        self.elimination_range = self.get_parameter('elimination_range').value
-        self.spawn_x = self.get_parameter('spawn_x').value
-        self.spawn_y = self.get_parameter('spawn_y').value
-        
-        self.get_logger().info('🤖 C-3PO Follower initialisé')
-        self.get_logger().info(f'Distance de suivi: {self.follow_distance}')
-        self.get_logger().info(f'Portée élimination: {self.elimination_range}')
-        
-        # État interne
-        self.current_mode = "following"  # "following" or "fighting"
-        self.r2d2_pose: Optional[RobotPose] = None
-        self.enemies: List[EnemyStatus] = []
-        self.c3po_pose = RobotPose()
-        self.c3po_pose.name = "c3po"
-        self.c3po_pose.x = self.spawn_x
-        self.c3po_pose.y = self.spawn_y
-        self.c3po_pose.theta = 0.0
-        self.c3po_pose.status = "initializing"
-        
-        # Subscribers
-        self.r2d2_subscriber = self.create_subscription(
-            RobotPose,
-            '/r2d2_pose',
-            self.r2d2_pose_callback,
-            10
-        )
-        
-        self.enemy_subscriber = self.create_subscription(
-            EnemyStatus,
-            '/enemy_status',
-            self.enemy_status_callback,
-            10
-        )
-        
-        # Publishers
-        self.pose_publisher = self.create_publisher(RobotPose, '/c3po_pose', 10)
-        
-        # Clients de service
-        self.teleport_client = self.create_client(TeleportAbsolute, '/turtle2/teleport_absolute')
-        self.remove_robot_client = self.create_client(RemoveRobot, '/remove_robot')
-        self.spawn_client = self.create_client(Spawn, '/spawn')
-        
-        # Attendre que les services soient disponibles
-        while not self.teleport_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('⏳ En attente du service /turtle2/teleport_absolute...')
-        
-        # Timer pour le comportement principal
-        self.create_timer(0.1, self.main_behavior_loop)  # 10 Hz
-        
-        # Spawn de C-3PO
-        self.spawn_c3po()
-        
-    def spawn_c3po(self):
-        """Faire apparaître C-3PO sur l'écran"""
-        self.get_logger().info('🎯 Apparition de C-3PO...')
-        
-        if self.spawn_client.wait_for_service(timeout_sec=5.0):
-            request = Spawn.Request()
-            request.x = self.spawn_x
-            request.y = self.spawn_y
-            request.theta = 0.0
-            request.name = 'turtle2'
-            
-            future = self.spawn_client.call_async(request)
-            rclpy.spin_until_future_complete(self, future)
-            
-            if future.result() is not None:
-                self.get_logger().info('✅ C-3PO apparu avec succès')
-            else:
-                self.get_logger().error('❌ Échec de l\'apparition de C-3PO')
+        self.vitesse = self.get_parameter('speed').value
+        self.distance_voulue = self.get_parameter('follow_distance').value
+        self.portee = self.get_parameter('elimination_range').value
+
+        self.pose = RobotPose(
+            name='c3po',
+            x=self.get_parameter('spawn_x').value,
+            y=self.get_parameter('spawn_y').value,
+            status='initializing')
+        self.r2d2 = None
+        self.ennemis = {}     # nom -> (x, y)
+        self.apparu = False
+        self.occupe = False   # vrai pendant un appel de service
+
+        self.publisher = self.create_publisher(RobotPose, '/c3po_pose', 10)
+        self.create_subscription(RobotPose, '/r2d2_pose', self.r2d2_callback, 10)
+        self.create_subscription(EnemyStatus, '/enemy_status', self.ennemi_callback, 10)
+        # Groupe à part : sinon la réponse d'un service attendrait la fin du
+        # callback qui l'attend lui-même, et le nœud se bloquerait.
+        groupe = ReentrantCallbackGroup()
+        self.spawn = self.create_client(Spawn, '/spawn', callback_group=groupe)
+        self.set_pen = self.create_client(SetPen, '/turtle2/set_pen', callback_group=groupe)
+        self.teleport = self.create_client(
+            TeleportAbsolute, '/turtle2/teleport_absolute', callback_group=groupe)
+        self.remove = self.create_client(RemoveRobot, '/remove_robot', callback_group=groupe)
+
+        self.create_timer(PERIODE, self.boucle)
+        self.get_logger().info('C-3PO prêt, en attente de turtlesim')
+
+    def r2d2_callback(self, msg):
+        self.r2d2 = msg
+
+    def ennemi_callback(self, msg):
+        if msg.state == 'alive':
+            self.ennemis[msg.name] = (msg.x, msg.y)
         else:
-            self.get_logger().error('❌ Service /spawn non disponible')
-    
-    def r2d2_pose_callback(self, msg: RobotPose):
-        """Callback pour la position de R2-D2"""
-        self.r2d2_pose = msg
-        self.get_logger().debug(f'📡 Position R2-D2 reçue: ({msg.x:.1f}, {msg.y:.1f})', 
-                               throttle_duration_sec=2.0)
-    
-    def enemy_status_callback(self, msg: EnemyStatus):
-        """Callback pour le statut des ennemis"""
-        # Mettre à jour ou ajouter l'ennemi
-        existing_enemy = None
-        for i, enemy in enumerate(self.enemies):
-            if enemy.name == msg.name:
-                existing_enemy = i
-                break
-        
-        if existing_enemy is not None:
-            if msg.state == "eliminated":
-                # Supprimer l'ennemi éliminé
-                self.enemies.pop(existing_enemy)
-                self.get_logger().info(f'🎯 Ennemi éliminé: {msg.name}')
-            else:
-                # Mettre à jour l'ennemi existant
-                self.enemies[existing_enemy] = msg
-        else:
-            if msg.state != "eliminated":
-                # Ajouter un nouvel ennemi
-                self.enemies.append(msg)
-                self.get_logger().info(f'⚠️ Nouvel ennemi détecté: {msg.name} à ({msg.x:.1f}, {msg.y:.1f})')
-    
-    def get_nearest_enemy(self) -> Optional[EnemyStatus]:
-        """Retourne l'ennemi le plus proche de C-3PO"""
-        if not self.enemies:
-            return None
-        
-        nearest_enemy = None
-        min_distance = float('inf')
-        
-        for enemy in self.enemies:
-            if enemy.state == "alive":
-                distance = self.calculate_distance(
-                    self.c3po_pose.x, self.c3po_pose.y, 
-                    enemy.x, enemy.y
-                )
-                if distance < min_distance:
-                    min_distance = distance
-                    nearest_enemy = enemy
-        
-        return nearest_enemy if min_distance <= self.elimination_range else None
-    
-    def calculate_distance(self, x1: float, y1: float, x2: float, y2: float) -> float:
-        """Calcule la distance entre deux points"""
-        return math.sqrt((x2 - x1)**2 + (y2 - y1)**2)
-    
-    def calculate_follow_pose(self) -> Optional[RobotPose]:
-        """Calcule la position de suivi basée sur R2-D2"""
-        if self.r2d2_pose is None:
-            return None
-        
-        # Calculer la direction vers R2-D2
-        dx = self.r2d2_pose.x - self.c3po_pose.x
-        dy = self.r2d2_pose.y - self.c3po_pose.y
-        distance = math.sqrt(dx**2 + dy**2)
-        
-        if distance == 0:
-            return None
-        
-        # Normaliser et appliquer la distance de suivi
-        if distance > self.follow_distance:
-            # Se rapprocher
-            ratio = (distance - self.follow_distance) / distance
-            target_x = self.c3po_pose.x + dx * ratio
-            target_y = self.c3po_pose.y + dy * ratio
-        elif distance < self.follow_distance - 0.1:
-            # S'éloigner un peu
-            ratio = (self.follow_distance - distance) / distance
-            target_x = self.c3po_pose.x - dx * ratio
-            target_y = self.c3po_pose.y - dy * ratio
-        else:
-            # Distance parfaite, rester sur place
-            return None
-        
-        follow_pose = RobotPose()
-        follow_pose.name = "c3po"
-        follow_pose.x = target_x
-        follow_pose.y = target_y
-        follow_pose.theta = math.atan2(dy, dx)  # Orientation vers R2-D2
-        follow_pose.status = "following"
-        
-        return follow_pose
-    
-    def eliminate_enemy(self, enemy: EnemyStatus):
-        """Élimine un ennemi en appelant le service"""
-        self.get_logger().info(f'⚔️ Tentative d\'élimination: {enemy.name}')
-        
-        if self.remove_robot_client.wait_for_service(timeout_sec=1.0):
-            request = RemoveRobot.Request()
-            request.name = enemy.name
-            
-            future = self.remove_robot_client.call_async(request)
-            rclpy.spin_until_future_complete(self, future)
-            
-            if future.result() is not None:
-                if future.result().success:
-                    self.get_logger().info(f'✅ Ennemi éliminé: {enemy.name}')
-                    self.current_mode = "following"
-                else:
-                    self.get_logger().warning(f'⚠️ Échec élimination: {future.result().message}')
-            else:
-                self.get_logger().error('❌ Erreur d\'appel au service remove_robot')
-        else:
-            self.get_logger().error('❌ Service /remove_robot non disponible')
-    
-    def move_to_pose(self, pose: RobotPose):
-        """Déplace C-3PO vers une position spécifique"""
-        if self.teleport_client.wait_for_service(timeout_sec=1.0):
-            request = TeleportAbsolute.Request()
-            request.x = pose.x
-            request.y = pose.y
-            request.theta = pose.theta
-            
-            future = self.teleport_client.call_async(request)
-            rclpy.spin_until_future_complete(self, future)
-            
-            # Mettre à jour la position interne
-            self.c3po_pose.x = pose.x
-            self.c3po_pose.y = pose.y
-            self.c3po_pose.theta = pose.theta
-            self.c3po_pose.status = pose.status
-    
-    def main_behavior_loop(self):
-        """Boucle principale de comportement de C-3PO"""
-        # Vérifier s'il y a des ennemis proches
-        nearest_enemy = self.get_nearest_enemy()
-        
-        if nearest_enemy and self.current_mode != "fighting":
-            self.get_logger().info(f'🚨 Mode combat activé! Ennemi: {nearest_enemy.name}')
-            self.current_mode = "fighting"
-        
-        if self.current_mode == "fighting" and nearest_enemy:
-            # Mode combat - éliminer l'ennemi
-            self.c3po_pose.status = "fighting"
-            self.eliminate_enemy(nearest_enemy)
-            
-        elif self.r2d2_pose and self.current_mode == "following":
-            # Mode suivi normal
-            follow_pose = self.calculate_follow_pose()
-            if follow_pose:
-                self.move_to_pose(follow_pose)
-                self.c3po_pose.status = "following"
-            else:
-                self.c3po_pose.status = "waiting"
-        
-        # Publier la position actuelle
-        self.publish_pose()
-    
-    def publish_pose(self):
-        """Publie la position actuelle de C-3PO"""
-        self.pose_publisher.publish(self.c3po_pose)
-        self.get_logger().debug(f'📡 C-3PO position: ({self.c3po_pose.x:.1f}, {self.c3po_pose.y:.1f}) - {self.c3po_pose.status}',
-                               throttle_duration_sec=2.0)
+            self.ennemis.pop(msg.name, None)
+
+    async def boucle(self):
+        if not self.occupe:
+            self.occupe = True
+            try:
+                await self.agir()
+            finally:
+                self.occupe = False
+        self.publisher.publish(self.pose)
+
+    async def agir(self):
+        if not self.apparu:
+            await self.apparaitre()
+            return
+
+        cible = plus_proche((self.pose.x, self.pose.y), self.ennemis, self.portee)
+        if cible is not None and self.remove.service_is_ready():
+            self.pose.status = 'fighting'
+            self.publisher.publish(self.pose)
+            await self.eliminer(cible)
+            return
+
+        if self.r2d2 is None or not self.teleport.service_is_ready():
+            self.pose.status = 'waiting'
+            return
+        self.pose.status = 'following'
+        suivante = position_de_suivi(
+            (self.pose.x, self.pose.y), (self.r2d2.x, self.r2d2.y),
+            self.distance_voulue, self.vitesse * PERIODE)
+        if suivante is not None:
+            await self.deplacer(*suivante)
+
+    async def apparaitre(self):
+        """Crée turtle2 : ses services n'existent qu'après cet appel."""
+        if not self.spawn.service_is_ready():
+            return
+        reponse = await self.spawn.call_async(Spawn.Request(
+            x=self.pose.x, y=self.pose.y, theta=0.0, name='turtle2'))
+        if reponse is None or not reponse.name:
+            self.get_logger().warning(
+                'turtle2 existe déjà, C-3PO la reprend', once=True)
+        if not self.set_pen.service_is_ready():
+            self.pose.status = 'waiting'
+            self.apparu = self.set_pen.wait_for_service(timeout_sec=2.0)
+            if not self.apparu:
+                return
+        # Stylo levé : C-3PO ne doit pas barrer le texte de R2-D2.
+        await self.set_pen.call_async(SetPen.Request(off=1))
+        self.apparu = True
+        self.get_logger().info('C-3PO est apparu')
+
+    async def eliminer(self, nom):
+        self.get_logger().info(f'Élimination de {nom}')
+        reponse = await self.remove.call_async(RemoveRobot.Request(name=nom))
+        # Même en cas de refus, on oublie l'ennemi : s'il est encore vivant,
+        # le prochain /enemy_status le fera réapparaître dans la liste.
+        self.ennemis.pop(nom, None)
+        if not reponse.success:
+            self.get_logger().warning(f'Échec : {reponse.message}')
+
+    async def deplacer(self, x, y):
+        theta = math.atan2(self.r2d2.y - y, self.r2d2.x - x)
+        await self.teleport.call_async(
+            TeleportAbsolute.Request(x=float(x), y=float(y), theta=float(theta)))
+        self.pose.x, self.pose.y, self.pose.theta = float(x), float(y), float(theta)
+
 
 def main(args=None):
     rclpy.init(args=args)
-    
+    noeud = C3POFollower()
     try:
-        c3po_follower = C3POFollower()
-        rclpy.spin(c3po_follower)
-    except KeyboardInterrupt:
+        rclpy.spin(noeud)
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        c3po_follower.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
+
 
 if __name__ == '__main__':
     main()

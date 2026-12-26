@@ -1,220 +1,149 @@
 #!/usr/bin/env python3
 """
-Nœud R2-D2 Master
-- Écrit "MASTER SIME" au centre de l'écran
-- Change aléatoirement la couleur du stylo
-- Publie sa position sur /r2d2_pose
+Nœud R2-D2 Master.
+
+- Écrit « MASTER SIME » au centre de l'écran
+- Change la couleur du stylo à chaque lettre
+- Publie sa position réelle sur /r2d2_pose
 """
 
-import rclpy
-from rclpy.node import Node
-from geometry_msgs.msg import Twist
-from turtlesim.srv import Spawn, Kill, SetPen, TeleportAbsolute
-from std_srvs.srv import Empty
 import math
 import random
-import time
 
-from mission_sime.msg import RobotPose
+import rclpy
+from mission_sime_interfaces.msg import RobotPose
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from std_srvs.srv import Empty
+from turtlesim.msg import Pose
+from turtlesim.srv import SetPen, TeleportAbsolute
+
+from mission_sime.geometrie import avancer, tracer_texte
+
+PERIODE = 0.05  # secondes
+
+COULEURS = {
+    'red': (255, 0, 0),
+    'green': (0, 255, 0),
+    'blue': (0, 0, 255),
+    'yellow': (255, 255, 0),
+    'purple': (255, 0, 255),
+    'orange': (255, 165, 0),
+    'pink': (255, 192, 203),
+}
+
 
 class R2D2Master(Node):
     def __init__(self):
         super().__init__('r2d2_master')
-        
-        # Déclaration des paramètres
-        self.declare_parameter('initial_x', 5.0)
-        self.declare_parameter('initial_y', 5.0)
-        self.declare_parameter('speed', 2.0)
+
+        self.declare_parameter('texte', 'MASTER SIME')
+        self.declare_parameter('speed', 4.0)
         self.declare_parameter('pen_colors', ['red', 'green', 'blue', 'yellow', 'purple'])
-        
-        # Récupération des paramètres
-        self.initial_x = self.get_parameter('initial_x').value
-        self.initial_y = self.get_parameter('initial_y').value
-        self.speed = self.get_parameter('speed').value
-        self.pen_colors = self.get_parameter('pen_colors').value
-        
-        self.get_logger().info('🤖 R2-D2 Master initialisé')
-        self.get_logger().info(f'Position initiale: ({self.initial_x}, {self.initial_y})')
-        self.get_logger().info(f'Vitesse: {self.speed}')
-        self.get_logger().info(f'Couleurs disponibles: {self.pen_colors}')
-        
-        # Publishers
-        self.pose_publisher = self.create_publisher(RobotPose, '/r2d2_pose', 10)
-        
-        # Clients de service
-        self.set_pen_client = self.create_client(SetPen, '/turtle1/set_pen')
-        self.teleport_client = self.create_client(TeleportAbsolute, '/turtle1/teleport_absolute')
-        self.clear_client = self.create_client(Empty, '/clear')
-        
-        # Attendre que les services soient disponibles
-        while not self.set_pen_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('⏳ En attente du service /turtle1/set_pen...')
-        
-        while not self.teleport_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('⏳ En attente du service /turtle1/teleport_absolute...')
-            
-        # Initialisation
-        self.init_turtle()
-        
-    def init_turtle(self):
-        """Initialise la tortue à la position de départ"""
-        self.get_logger().info('🎯 Initialisation de R2-D2...')
-        
-        # Téléportation à la position initiale
-        self.teleport(self.initial_x, self.initial_y, 0.0)
-        
-        # Configuration du stylo initial
-        self.set_random_pen_color()
-        
-        # Effacer l'écran
-        self.clear_screen()
-        
-        # Démarrer l'écriture après un court délai
-        self.create_timer(2.0, self.start_writing)
-    
-    def teleport(self, x, y, theta):
-        """Téléporte la tortue à une position absolue"""
-        request = TeleportAbsolute.Request()
-        request.x = x
-        request.y = y
-        request.theta = theta
-        
-        future = self.teleport_client.call_async(request)
-        rclpy.spin_until_future_complete(self, future)
-        
-    def set_random_pen_color(self):
-        """Change la couleur du stylo de manière aléatoire"""
-        color = random.choice(self.pen_colors)
-        
-        # Mapping des couleurs vers les valeurs RGB
-        color_map = {
-            'red': (255, 0, 0),
-            'green': (0, 255, 0),
-            'blue': (0, 0, 255),
-            'yellow': (255, 255, 0),
-            'purple': (255, 0, 255),
-            'orange': (255, 165, 0),
-            'pink': (255, 192, 203)
-        }
-        
-        r, g, b = color_map.get(color, (255, 255, 255))
-        
-        request = SetPen.Request()
-        request.r = r
-        request.g = g
-        request.b = b
-        request.width = 3
-        request.off = 0  # Stylo activé
-        
-        future = self.set_pen_client.call_async(request)
-        rclpy.spin_until_future_complete(self, future)
-        
-        self.get_logger().info(f'🎨 Couleur du stylo changée: {color}')
-    
-    def clear_screen(self):
-        """Efface l'écran de turtlesim"""
-        if self.clear_client.wait_for_service(timeout_sec=1.0):
-            request = Empty.Request()
-            future = self.clear_client.call_async(request)
-            rclpy.spin_until_future_complete(self, future)
-            self.get_logger().info('🧹 Écran effacé')
-    
-    def start_writing(self):
-        """Démarre l'écriture de 'MASTER SIME'"""
-        self.get_logger().info('✍️ Début de l\'écriture: MASTER SIME')
-        
-        # Calcul de la position de départ pour centrer le texte
-        start_x = 2.0
-        start_y = 6.0
-        
-        # Téléportation au point de départ
-        self.teleport(start_x, start_y, 0.0)
-        
-        # Écriture lettre par lettre
-        text = "MASTER SIME"
-        letter_spacing = 1.2
-        
-        for i, letter in enumerate(text):
-            if letter == ' ':
-                # Espace - juste avancer
-                current_x, current_y, _ = self.get_current_pose()
-                self.teleport(current_x + letter_spacing, current_y, 0.0)
-                continue
-                
-            # Changer la couleur pour chaque lettre
-            self.set_random_pen_color()
-            
-            # Dessiner la lettre
-            self.draw_letter(letter, start_x + i * letter_spacing, start_y)
-            
-            # Publier la position après chaque lettre
-            self.publish_pose(f"writing_{letter}")
-            
-            # Pause entre les lettres
-            time.sleep(0.5)
-        
-        self.get_logger().info('✅ Écriture terminée: MASTER SIME')
-        self.publish_pose("mission_complete")
-    
-    def draw_letter(self, letter, x, y):
-        """Dessine une lettre à la position spécifiée"""
-        self.get_logger().info(f'📝 Dessin de la lettre: {letter}')
-        
-        # Patterns de dessin pour chaque lettre (simplifiés)
-        letter_patterns = {
-            'M': [(x, y), (x, y+2), (x+0.7, y+1), (x+1.4, y+2), (x+1.4, y)],
-            'A': [(x, y), (x+0.7, y+2), (x+1.4, y), (x+0.2, y+1), (x+1.2, y+1)],
-            'S': [(x+1, y), (x, y+0.5), (x+1, y+1), (x, y+1.5), (x+1, y+2)],
-            'T': [(x, y+2), (x+1.4, y+2), (x+0.7, y+2), (x+0.7, y)],
-            'E': [(x, y), (x, y+2), (x+1, y+2), (x, y+1), (x+1, y+1), (x, y), (x+1, y)],
-            'R': [(x, y), (x, y+2), (x+1, y+2), (x+1.4, y+1), (x+1, y), (x+1.4, y)],
-            'I': [(x+0.7, y), (x+0.7, y+2)],
-            'S': [(x+1, y), (x, y+0.5), (x+1, y+1), (x, y+1.5), (x+1, y+2)],  # Deuxième S
-            'E': [(x, y), (x, y+2), (x+1, y+2), (x, y+1), (x+1, y+1), (x, y), (x+1, y)],  # Deuxième E
-        }
-        
-        pattern = letter_patterns.get(letter, [])
-        
-        if pattern:
-            # Se téléporter au premier point
-            self.teleport(pattern[0][0], pattern[0][1], 0.0)
-            
-            # Dessiner la lettre point par point
-            for point in pattern[1:]:
-                self.teleport(point[0], point[1], 0.0)
-                time.sleep(0.1)  # Pause pour visualisation
-    
-    def get_current_pose(self):
-        """Retourne la position actuelle (simulée)"""
-        # Dans une vraie implémentation, on souscrirait à /turtle1/pose
-        # Pour la simulation, on garde une trace interne
-        return self.initial_x, self.initial_y, 0.0
-    
-    def publish_pose(self, status="writing"):
-        """Publie la position actuelle sur /r2d2_pose"""
-        x, y, theta = self.get_current_pose()
-        
-        msg = RobotPose()
-        msg.name = "r2d2"
-        msg.x = float(x)
-        msg.y = float(y)
-        msg.theta = float(theta)
-        msg.status = status
-        
-        self.pose_publisher.publish(msg)
-        self.get_logger().info(f'📡 Position publiée: ({x:.1f}, {y:.1f}) - {status}', throttle_duration_sec=2.0)
+        self.vitesse = self.get_parameter('speed').value
+        self.couleurs = [
+            c for c in self.get_parameter('pen_colors').value if c in COULEURS] or ['red']
+
+        self.etapes = tracer_texte(self.get_parameter('texte').value)
+        self.position = 0          # index de l'étape en cours
+        self.lettre_index = None   # lettre en cours, pour changer de couleur
+        self.stylo_pose = None     # état du stylo déjà envoyé à turtlesim
+        self.pose = None           # dernière pose reçue de turtlesim
+        self.statut = 'waiting'
+        self.occupe = False        # vrai pendant un appel de service
+
+        self.publisher = self.create_publisher(RobotPose, '/r2d2_pose', 10)
+        self.create_subscription(Pose, '/turtle1/pose', self.pose_callback, 10)
+        # Groupe à part : sinon la réponse d'un service attendrait la fin du
+        # callback qui l'attend lui-même, et le nœud se bloquerait.
+        groupe = ReentrantCallbackGroup()
+        self.set_pen = self.create_client(SetPen, '/turtle1/set_pen', callback_group=groupe)
+        self.teleport = self.create_client(
+            TeleportAbsolute, '/turtle1/teleport_absolute', callback_group=groupe)
+        self.clear = self.create_client(Empty, '/clear', callback_group=groupe)
+
+        self.create_timer(PERIODE, self.boucle)
+        self.create_timer(0.1, self.publier_pose)
+        self.get_logger().info('R2-D2 prêt, en attente de turtlesim')
+
+    def pose_callback(self, msg):
+        self.pose = msg
+
+    async def boucle(self):
+        """
+        Exécute un petit déplacement.
+
+        Les appels de service sont attendus avec `await` : l'exécuteur continue de
+        tourner, alors que `spin_until_future_complete` dans un callback le bloque.
+        """
+        if self.occupe or self.pose is None or self.statut == 'mission_complete':
+            return
+        if not all(c.service_is_ready() for c in (self.set_pen, self.teleport, self.clear)):
+            return
+        self.occupe = True
+        try:
+            await self.avancer_dans_le_trace()
+        finally:
+            self.occupe = False
+
+    async def avancer_dans_le_trace(self):
+        if self.statut == 'waiting':
+            await self.regler_stylo(False)
+            await self.clear.call_async(Empty.Request())
+            self.statut = 'starting'
+
+        if self.position >= len(self.etapes):
+            await self.regler_stylo(False)
+            self.statut = 'mission_complete'
+            self.get_logger().info('Écriture terminée')
+            return
+
+        etape = self.etapes[self.position]
+        if etape.index != self.lettre_index:
+            self.lettre_index = etape.index
+            self.couleur = random.choice(self.couleurs)
+            self.stylo_pose = None
+            self.statut = f'writing_{etape.index}_{etape.lettre}'
+            self.get_logger().info(f'Lettre {etape.lettre} en {self.couleur}')
+        await self.regler_stylo(etape.stylo)
+
+        x, y = avancer(
+            self.pose.x, self.pose.y, etape.x, etape.y, self.vitesse * PERIODE)
+        requete = TeleportAbsolute.Request()
+        requete.x, requete.y = float(x), float(y)
+        requete.theta = float(math.atan2(etape.y - self.pose.y, etape.x - self.pose.x))
+        await self.teleport.call_async(requete)
+        self.pose.x, self.pose.y, self.pose.theta = requete.x, requete.y, requete.theta
+        if (x, y) == (etape.x, etape.y):
+            self.position += 1
+
+    async def regler_stylo(self, pose):
+        if pose == self.stylo_pose:
+            return
+        r, g, b = COULEURS[getattr(self, 'couleur', 'red')]
+        requete = SetPen.Request(r=r, g=g, b=b, width=3, off=0 if pose else 1)
+        await self.set_pen.call_async(requete)
+        self.stylo_pose = pose
+
+    def publier_pose(self):
+        if self.pose is None:
+            return
+        self.publisher.publish(RobotPose(
+            name='r2d2', x=self.pose.x, y=self.pose.y,
+            theta=self.pose.theta, status=self.statut))
+
 
 def main(args=None):
     rclpy.init(args=args)
-    
+    noeud = R2D2Master()
     try:
-        r2d2_master = R2D2Master()
-        rclpy.spin(r2d2_master)
-    except KeyboardInterrupt:
+        rclpy.spin(noeud)
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        r2d2_master.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
+
 
 if __name__ == '__main__':
     main()

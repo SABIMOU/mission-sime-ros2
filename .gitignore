@@ -21,3 +21,4 @@ Thumbs.db
 # Documentation générée
 docs/_build/
 *.tmp
+.pytest_cache/
